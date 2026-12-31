@@ -523,6 +523,74 @@ fn tagged_template() {
 }
 
 #[test]
+fn tagged_template_preserves_this() {
+    run_test_actions([TestAction::run(indoc! {r#"
+            const obj = {
+                fn(strings, value) {
+                    return this === obj && strings[0] === "hi" && value === 7;
+                },
+            };
+
+            const key = "fn";
+            if (!(obj.fn)`hi${7}`) {
+                throw new Error("(obj.fn) should preserve this binding");
+            }
+            if (!((obj.fn))`hi${7}`) {
+                throw new Error("((obj.fn)) should preserve this binding");
+            }
+            if (!(obj["fn"])`hi${7}`) {
+                throw new Error('(obj["fn"]) should preserve this binding');
+            }
+            if (!((obj[key]))`hi${7}`) {
+                throw new Error("((obj[key])) should preserve this binding");
+            }
+            if (!(obj?.fn)`hi${7}` || !((obj?.fn))`hi${7}`) {
+                throw new Error("(obj?.fn) should preserve this binding");
+            }
+
+            let strictThis = "unset";
+            const checkStrict = {
+                fn() {
+                    "use strict";
+                    strictThis = this;
+                },
+            };
+            (0, checkStrict.fn)`hi`;
+            if (strictThis !== undefined) {
+                throw new Error("(0, checkStrict.fn) should lose reference base and pass undefined");
+            }
+
+            with (obj) {
+                if (!fn`hi${7}` || !(fn)`hi${7}`) {
+                    throw new Error("with-object identifier tagged template should preserve this binding");
+                }
+            }
+
+            class Base {
+                method(strings) {
+                    return this;
+                }
+            }
+            class Sub extends Base {
+                #priv(strings) {
+                    return this;
+                }
+                check() {
+                    return (
+                        super.method`hi` === this &&
+                        (super.method)`hi` === this &&
+                        (this.#priv)`hi` === this &&
+                        ((this.#priv))`hi` === this
+                    );
+                }
+            }
+            if (!new Sub().check()) {
+                throw new Error("super and parenthesized private method tagged templates should preserve this");
+            }
+        "#})]);
+}
+
+#[test]
 fn template_literal() {
     run_test_actions([TestAction::assert_eq(
         indoc! {r#"

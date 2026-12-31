@@ -2836,6 +2836,63 @@ impl<'ctx> ByteCompiler<'ctx> {
         dst
     }
 
+    /// Compiles a call target expression, preserving its `this` binding if it evaluates
+    /// to a reference with a base object, and pushes `[this, callee]` onto the stack.
+    pub(super) fn compile_call_target_preserve_this(&mut self, target: &Expression) {
+        match target.flatten() {
+            Expression::PropertyAccess(access) => {
+                let this = self.register_allocator.alloc();
+                let dst = self.register_allocator.alloc();
+                self.compile_access_preserve_this(access, &this, &dst);
+                self.push_from_register(&this);
+                self.push_from_register(&dst);
+                self.register_allocator.dealloc(this);
+                self.register_allocator.dealloc(dst);
+            }
+            Expression::Optional(opt) => {
+                let this = self.register_allocator.alloc();
+                let dst = self.register_allocator.alloc();
+                self.compile_optional_preserve_this(opt, &this, &dst);
+                self.push_from_register(&this);
+                self.push_from_register(&dst);
+                self.register_allocator.dealloc(this);
+                self.register_allocator.dealloc(dst);
+            }
+            Expression::Identifier(ident) if self.in_with => {
+                let name = self.resolve_identifier_expect(*ident);
+                let binding = self.lexical_scope.get_identifier_reference(name);
+                let index = self.get_binding(&binding);
+                let index = match index {
+                    Some(BindingKind::Global(index) | BindingKind::Stack(index)) => index,
+                    Some(BindingKind::Local(_)) | None => {
+                        unreachable!("with binding cannot be local")
+                    }
+                };
+                // Resolve the binding exactly once. `GetNameAndLocator` fetches
+                // the callee value and records the resolved locator on the
+                // binding stack; `ThisForObjectEnvironmentName` then derives the
+                // `this` value (`WithBaseObject`) from that same locator without
+                // re-scanning the environment chain. This guarantees `HasBinding`
+                // (and the binding object's `[[HasProperty]]` trap) runs once, as
+                // required by the specification.
+                let this = self.register_allocator.alloc();
+                let value = self.register_allocator.alloc();
+                self.bytecode
+                    .emit_get_name_and_locator(value.variable(), index.into());
+                self.bytecode
+                    .emit_this_for_object_environment_name(this.variable());
+                self.push_from_register(&this);
+                self.push_from_register(&value);
+                self.register_allocator.dealloc(value);
+                self.register_allocator.dealloc(this);
+            }
+            expr => {
+                self.push_from_register(&Register::undefined_register());
+                self.compile_expr_to_stack(expr);
+            }
+        }
+    }
+
     fn call(&mut self, callable: Callable<'_>, dst: CallResultDest<'_>) {
         #[derive(PartialEq)]
         enum CallKind {
@@ -2849,74 +2906,18 @@ impl<'ctx> ByteCompiler<'ctx> {
             Callable::New(new) => (new.call(), CallKind::New),
         };
 
-        match call.function().flatten() {
-            Expression::PropertyAccess(access) if kind == CallKind::Call => {
-                let this = self.register_allocator.alloc();
-                let dst = self.register_allocator.alloc();
-                self.compile_access_preserve_this(access, &this, &dst);
-                self.push_from_register(&this);
-                self.push_from_register(&dst);
-                self.register_allocator.dealloc(this);
-                self.register_allocator.dealloc(dst);
+        if kind == CallKind::Call {
+            let target = call.function().flatten();
+            if matches!(target, Expression::Identifier(ident) if ident.sym() == Sym::EVAL) {
+                kind = CallKind::CallEval;
             }
-            Expression::Optional(opt) if kind == CallKind::Call => {
-                let this = self.register_allocator.alloc();
-                let dst = self.register_allocator.alloc();
-                self.compile_optional_preserve_this(opt, &this, &dst);
-                self.push_from_register(&this);
-                self.push_from_register(&dst);
-                self.register_allocator.dealloc(this);
-                self.register_allocator.dealloc(dst);
-            }
-            expr if kind == CallKind::Call => {
-                if let Expression::Identifier(ident) = expr {
-                    if ident.sym() == Sym::EVAL {
-                        kind = CallKind::CallEval;
-                    }
-
-                    if self.in_with {
-                        let name = self.resolve_identifier_expect(*ident);
-                        let binding = self.lexical_scope.get_identifier_reference(name);
-                        let index = self.get_binding(&binding);
-                        let index = match index {
-                            Some(BindingKind::Global(index) | BindingKind::Stack(index)) => index,
-                            Some(BindingKind::Local(_)) | None => {
-                                unreachable!("with binding cannot be local")
-                            }
-                        };
-                        // Resolve the binding exactly once. `GetNameAndLocator` fetches
-                        // the callee value and records the resolved locator on the
-                        // binding stack; `ThisForObjectEnvironmentName` then derives the
-                        // `this` value (`WithBaseObject`) from that same locator without
-                        // re-scanning the environment chain. This guarantees `HasBinding`
-                        // (and the binding object's `[[HasProperty]]` trap) runs once, as
-                        // required by the specification.
-                        let this = self.register_allocator.alloc();
-                        let value = self.register_allocator.alloc();
-                        self.bytecode
-                            .emit_get_name_and_locator(value.variable(), index.into());
-                        self.bytecode
-                            .emit_this_for_object_environment_name(this.variable());
-                        self.push_from_register(&this);
-                        self.push_from_register(&value);
-                        self.register_allocator.dealloc(value);
-                        self.register_allocator.dealloc(this);
-                    } else {
-                        self.push_from_register(&Register::undefined_register());
-                        self.compile_expr_to_stack(expr);
-                    }
-                } else {
-                    self.push_from_register(&Register::undefined_register());
-                    self.compile_expr_to_stack(expr);
-                }
-            }
-            expr => {
-                let value = self.register_allocator.alloc();
-                self.compile_expr(expr, &value);
-                self.push_from_register(&Register::undefined_register());
-                self.push_from_register(&value);
-                self.register_allocator.dealloc(value);
-            }
+            self.compile_call_target_preserve_this(target);
+        } else {
+            let value = self.register_allocator.alloc();
+            self.compile_expr(call.function().flatten(), &value);
+            self.push_from_register(&Register::undefined_register());
+            self.push_from_register(&value);
+            self.register_allocator.dealloc(value);
         }
 
         let mut compiler = self.position_guard(call);

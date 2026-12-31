@@ -24,7 +24,6 @@ use boa_ast::{
     Expression,
     expression::{
         ImportPhase,
-        access::{PropertyAccess, PropertyAccessField},
         literal::{
             Literal as AstLiteral, LiteralKind as AstLiteralKind, TemplateElement, TemplateLiteral,
         },
@@ -246,49 +245,7 @@ impl ByteCompiler<'_> {
                 self.patch_jump(resume_exit);
             }
             Expression::TaggedTemplate(template) => {
-                let this = self.register_allocator.alloc();
-                let function = self.register_allocator.alloc();
-
-                match template.tag() {
-                    Expression::PropertyAccess(PropertyAccess::Simple(access)) => {
-                        self.compile_expr(access.target(), &this);
-                        match access.field() {
-                            PropertyAccessField::Const(ident) => {
-                                self.emit_get_property_by_name(&function, None, &this, ident.sym());
-                            }
-                            PropertyAccessField::Expr(field) => {
-                                let key = self.register_allocator.alloc();
-                                self.compile_expr(field, &key);
-                                self.bytecode.emit_get_property_by_value(
-                                    function.variable(),
-                                    key.variable(),
-                                    this.variable(),
-                                    this.variable(),
-                                );
-                                self.register_allocator.dealloc(key);
-                            }
-                        }
-                    }
-                    Expression::PropertyAccess(PropertyAccess::Private(access)) => {
-                        let index = self.get_or_insert_private_name(access.field());
-                        self.compile_expr(access.target(), &this);
-                        self.bytecode.emit_get_private_field(
-                            function.variable(),
-                            this.variable(),
-                            index.into(),
-                        );
-                    }
-                    expr => {
-                        self.bytecode.emit_store_undefined(this.variable());
-                        self.compile_expr(expr, &function);
-                    }
-                }
-
-                self.push_from_register(&this);
-                self.push_from_register(&function);
-
-                self.register_allocator.dealloc(this);
-                self.register_allocator.dealloc(function);
+                self.compile_call_target_preserve_this(template.tag());
 
                 let site = template.identifier();
                 let count = template.cookeds().len() as u32;
